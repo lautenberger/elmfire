@@ -61,6 +61,7 @@ LOGICAL, SAVE :: FIRSTCALL
 LOGICAL, DIMENSION(1:100) :: ALREADY_IGNITED
 
 real, allocatable, dimension(:,:) :: phi_previous
+LOGICAL :: PHI_PREVIOUS_SYNCED, PHI_CHANGED
 
 CHARACTER(4) :: FOUR_IWX_BAND, FOUR_IRANK_WORLD
 CHARACTER(256) :: LOG_MSG
@@ -122,6 +123,7 @@ endif
 
 if (.not. allocated(phi_previous)) allocate(phi_previous(ANALYSIS_NCOLS, ANALYSIS_NROWS))
 phi_previous(:,:) = 2
+PHI_PREVIOUS_SYNCED = .FALSE.
 
 DO WHILE (T .le. totalDuration)
    ! if (ICASE .ge. 9945) then
@@ -1789,6 +1791,9 @@ DO WHILE (T .le. totalDuration)
          DT = DT_METEOROLOGY
       ENDIF
 
+      ! Copy PHIP into phi_previous, noting whether any cell changed by 0.001 or more this step
+      CALL UPDATE_PHI_PREVIOUS
+
       ! check if propagation has stalled for an early exit (only after one weather interval of
       ! simulated time, since early small-DT steps change PHI by less than the threshold)
       if ( T - (SIMULATION_TSTART + (IWX_BAND - 1) * DT_METEOROLOGY) .GT. DT_METEOROLOGY .AND. &
@@ -1796,7 +1801,7 @@ DO WHILE (T .le. totalDuration)
            ( (.NOT. ENABLE_SPOTTING) .OR. USE_SUPERSEDED_SPOTTING .OR. &
              (TRIM(ACCUMULATION_MODEL) .EQ. 'EULERIAN'   .AND. LIST_EMBER_TRACKER%NUM_NODES .LT. 1) .OR. &
              (TRIM(ACCUMULATION_MODEL) .EQ. 'LAGRANGIAN' .AND. NUM_TRACKED_EMBERS .LT. 1) ) ) then
-         if (all(abs(PHIP - phi_previous) .lt. 0.001)) then
+         if (.NOT. PHI_CHANGED) then
             WRITE(LOG_MSG,'(A,I0,A,F10.1,A,F10.1)') '[',ICASE,'] STOPPING: FIRE FRONT PROPAGATION STALLED'
             WRITE(*,'(A)') TRIM(LOG_MSG)
             SIMULATION_TSTOP_HOURS = T / 3600.
@@ -1805,8 +1810,6 @@ DO WHILE (T .le. totalDuration)
             DT = DT_METEOROLOGY
          endif
       endif
-
-      phi_previous = PHIP
 
       CALL ACCUMULATE_CPU_USAGE(54, IT1, IT2)
 
@@ -2134,6 +2137,82 @@ DO WHILE (T .le. totalDuration)
    !    WRITE(*,'(A)') TRIM(LOG_MSG)
    ! endif
 ENDDO
+
+CONTAINS
+
+! *****************************************************************************
+SUBROUTINE UPDATE_PHI_PREVIOUS
+! *****************************************************************************
+! Copies PHIP into phi_previous and sets PHI_CHANGED if any cell changed by 0.001
+! or more since the previous call (the stalled-propagation check).
+!
+! The first call of a case compares and copies the whole grid. Later calls visit
+! only the cells that can have been written since the previous call:
+!   - every cell tagged so far this case: RK2_INTEGRATE and UNTAG_CELLS write only
+!     tagged cells, and ember and spot-fire ignitions tag the cell they ignite;
+!   - the fixed and random ignition cells, which are rewritten every step and stay
+!     untagged if nonburnable;
+!   - the two-cell border, which TAG_BAND never tags.
+! Every other cell still equals phi_previous, so the result is the same as the
+! whole-grid comparison and copy, which cost O(NX*NY) on every time step.
+
+INTEGER :: I, IX, IY
+
+IF (.NOT. PHI_PREVIOUS_SYNCED) THEN
+   PHI_CHANGED = .NOT. ALL(ABS(PHIP - phi_previous) .LT. 0.001)
+   phi_previous = PHIP
+   PHI_PREVIOUS_SYNCED = .TRUE.
+   RETURN
+ENDIF
+
+PHI_CHANGED = .FALSE.
+
+DO I = 1, NUM_EVERTAGGED
+   CALL UPDATE_PHI_PREVIOUS_CELL(INT(EVERTAGGED_IX(I)), INT(EVERTAGGED_IY(I)))
+ENDDO
+
+DO I = 1, NUM_IGNITIONS
+   CALL UPDATE_PHI_PREVIOUS_CELL(ICOL_FROM_X(X_IGN(I),ANALYSIS_XLLCORNER,ANALYSIS_CELLSIZE), &
+                                 IROW_FROM_Y(Y_IGN(I),ANALYSIS_YLLCORNER,ANALYSIS_CELLSIZE))
+ENDDO
+
+IF (RANDOM_IGNITIONS) CALL UPDATE_PHI_PREVIOUS_CELL(IX_IGN, IY_IGN)
+
+! Border: columns 1-2 and NX-1..NX on every row, then rows 1-2 and NY-1..NY in between
+DO IY = 1, NY
+   DO IX = 1, MIN(2, NX)
+      CALL UPDATE_PHI_PREVIOUS_CELL(IX, IY)
+   ENDDO
+   DO IX = MAX(3, NX - 1), NX
+      CALL UPDATE_PHI_PREVIOUS_CELL(IX, IY)
+   ENDDO
+ENDDO
+DO IX = 3, NX - 2
+   DO IY = 1, MIN(2, NY)
+      CALL UPDATE_PHI_PREVIOUS_CELL(IX, IY)
+   ENDDO
+   DO IY = MAX(3, NY - 1), NY
+      CALL UPDATE_PHI_PREVIOUS_CELL(IX, IY)
+   ENDDO
+ENDDO
+
+! *****************************************************************************
+END SUBROUTINE UPDATE_PHI_PREVIOUS
+! *****************************************************************************
+
+! *****************************************************************************
+SUBROUTINE UPDATE_PHI_PREVIOUS_CELL(IX, IY)
+! *****************************************************************************
+
+INTEGER, INTENT(IN) :: IX, IY
+
+IF (IX .LT. 1 .OR. IX .GT. NX .OR. IY .LT. 1 .OR. IY .GT. NY) RETURN
+IF (.NOT. (ABS(PHIP(IX,IY) - phi_previous(IX,IY)) .LT. 0.001)) PHI_CHANGED = .TRUE.
+phi_previous(IX,IY) = PHIP(IX,IY)
+
+! *****************************************************************************
+END SUBROUTINE UPDATE_PHI_PREVIOUS_CELL
+! *****************************************************************************
 
 ! *****************************************************************************
 END SUBROUTINE LEVEL_SET_PROPAGATION
